@@ -189,6 +189,7 @@ ReActAgent.Builder agentBuilder =
 | `defaultSessionId` | `String` | agent `name` | 当某次调用的 `RuntimeContext` 没带 `sessionId` 时的兜底值 |
 | `permissionContext` | `PermissionContextState` | 默认 `DEFAULT` 模式 | 工具执行的细粒度规则，参见 [权限系统](/dev/zh/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | ReAct 主循环最大迭代次数 |
+| `structuredOutputGraceIters` | `int` | `5` | 结构化输出降级路径共享的重试轮数，必须大于零 |
 
 ## 运行智能体
 
@@ -604,6 +605,8 @@ System.out.println(weather.temperature());   // "18°C"
 |------|------|------|
 | **原生路径** | 模型支持 `response_format` + tools 并行（OpenAI、DashScope 等） | 将 JSON Schema 通过 `response_format` 直接传给模型 API，模型保证输出合法 JSON，循环自然结束 |
 | **降级路径** | 模型不支持原生结构化输出（Anthropic、Ollama 等） | 注入 `generate_response` 合成工具 + 指令提示，模型以 tool call 方式输出结构化结果 |
+
+在降级路径中，达到 `maxIters` 前，模型只返回纯文本时，Agent 最多重试 3 次。这些重试会消耗 `structuredOutputGraceIters`（JSON 字段为 `structured_output_grace_iters`）。例如，设置 `ReActAgent.builder().structuredOutputGraceIters(2)` 后，如果提前重试了 1 次，达到 `maxIters` 后就只剩 1 轮可以要求模型调用 `generate_response`。如果仍未得到结构化结果，Agent 会按原流程返回标记为 `MAX_ITERATIONS` 的总结。
 
 无论哪条路径，调用方的代码完全相同——路径选择对用户透明。
 

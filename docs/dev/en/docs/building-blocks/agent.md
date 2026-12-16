@@ -187,6 +187,7 @@ The `ModelRegistry` string form (`<provider>:<model>`) requires the matching mod
 | `defaultSessionId` | `String` | agent `name` | Fallback `sessionId` used when a call's `RuntimeContext` carries none |
 | `permissionContext` | `PermissionContextState` | `DEFAULT` mode | Fine-grained tool execution rules, see [Permission System](/dev/en/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | Max iterations of the ReAct main loop |
+| `structuredOutputGraceIters` | `int` | `5` | Shared retry budget for fallback structured output (must be positive) |
 
 ## Running an agent
 
@@ -605,6 +606,8 @@ The framework automatically selects the implementation path based on model capab
 |------|-----------|----------|
 | **Native** | Model supports `response_format` with tools (OpenAI, DashScope, etc.) | JSON Schema is passed directly to the model API via `response_format`; the model guarantees valid JSON output, and the loop terminates naturally |
 | **Fallback** | Model lacks native structured output (Anthropic, Ollama, etc.) | A synthetic `generate_response` tool is injected with an instruction hint; the model calls this tool to emit its structured result |
+
+On the fallback path, the agent can retry a plain-text answer up to three times before reaching `maxIters`. These retries count against `structuredOutputGraceIters` (JSON key `structured_output_grace_iters`). For example, with `ReActAgent.builder().structuredOutputGraceIters(2)`, one early retry leaves one extra round to request `generate_response` after `maxIters`. If the agent still has no structured result, it returns the usual `MAX_ITERATIONS` summary.
 
 Either way, the caller's code is identical — path selection is transparent.
 

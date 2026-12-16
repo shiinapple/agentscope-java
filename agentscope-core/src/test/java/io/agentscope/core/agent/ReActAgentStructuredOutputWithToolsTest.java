@@ -25,7 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.TestConstants;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -36,6 +38,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
@@ -51,6 +54,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -338,6 +343,271 @@ class ReActAgentStructuredOutputWithToolsTest {
                 "Fallback path should inject generate_response tool");
         assertFalse(
                 model.optionsHaveResponseFormat(), "Fallback path should not set response_format");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void finishesStructuredOutputAfterLastRegularToolRound(boolean stream) {
+        AtomicInteger rounds = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages -> {
+                            if (rounds.getAndIncrement() == 0) {
+                                return List.of(weatherToolCall("weather-1"));
+                            }
+                            assertTrue(
+                                    messages.get(messages.size() - 1)
+                                            .getTextContent()
+                                            .contains("You MUST call the `generate_response`"));
+                            return fallbackResponder().apply(List.of());
+                        }) {
+                    @Override
+                    public boolean supportsToolChoiceSpecific() {
+                        return true;
+                    }
+                };
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new DummyTools());
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .sysPrompt("test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(1)
+                        .build();
+
+        Msg result =
+                (stream
+                                ? agent.streamEvents(
+                                                userMsg(),
+                                                WeatherInfo.class,
+                                                RuntimeContext.empty())
+                                        .ofType(AgentResultEvent.class)
+                                        .map(AgentResultEvent::getResult)
+                                        .last()
+                                : agent.call(userMsg(), WeatherInfo.class))
+                        .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertTrue(result.hasStructuredData(), "The boundary round should run generate_response");
+        assertEquals("Shanghai", result.getStructuredData(WeatherInfo.class).city);
+        assertEquals(
+                new ToolChoice.Specific("generate_response"),
+                model.getCapturedOptions().getToolChoice());
+        assertEquals(2, rounds.get());
+    }
+
+    @Test
+    void ignoredResponseToolConsumesExactlyTheDefaultGraceWindow() {
+        AtomicInteger rounds = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages -> {
+                            int round = rounds.incrementAndGet();
+                            if (round > 6) {
+                                return List.of(plainResponse());
+                            }
+                            return List.of(weatherToolCall("weather-" + round));
+                        }) {
+                    @Override
+                    public boolean supportsToolChoiceSpecific() {
+                        return false;
+                    }
+                };
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new DummyTools());
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .sysPrompt("test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(1)
+                        .build();
+
+        Msg result =
+                agent.call(userMsg(), WeatherInfo.class)
+                        .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(7, rounds.get(), "one regular round, five grace rounds and a summary");
+    }
+
+    @Test
+    void proseRetryDoesNotForceEverySubsequentRegularRound() {
+        AtomicInteger calls = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages ->
+                                switch (calls.incrementAndGet()) {
+                                    case 1 -> List.of(plainResponse());
+                                    case 2 -> List.of(weatherToolCall("weather"));
+                                    default -> fallbackResponder().apply(List.of());
+                                }) {
+                    @Override
+                    public boolean supportsToolChoiceSpecific() {
+                        return true;
+                    }
+                };
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new DummyTools());
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(3)
+                        .structuredOutputGraceIters(1)
+                        .build();
+
+        Msg result =
+                agent.call(userMsg(), WeatherInfo.class)
+                        .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertTrue(result.hasStructuredData());
+        assertEquals(3, calls.get());
+        assertFalse(model.getCapturedOptions().getToolChoice() instanceof ToolChoice.Specific);
+    }
+
+    @Test
+    void exhaustedProseBudgetAtLastRegularRoundSummarizes() {
+        AtomicInteger calls = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages -> {
+                            calls.incrementAndGet();
+                            return List.of(plainResponse());
+                        });
+        ReActAgent.Builder builder =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .model(model)
+                        .maxIters(2)
+                        .structuredOutputGraceIters(1);
+        ReActAgent agent = builder.copy().build();
+        assertEquals(1, agent.getReactConfig().structuredOutputGraceIters());
+        assertEquals(
+                1,
+                ReActAgent.Builder.fromAgent(agent)
+                        .build()
+                        .getReactConfig()
+                        .structuredOutputGraceIters());
+
+        Msg result =
+                agent.call(userMsg(), WeatherInfo.class)
+                        .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(3, calls.get(), "Initial prose, one retry and one summary");
+    }
+
+    @Test
+    void proseRetriesAndPostLimitRoundsShareTheGraceBudget() {
+        assertBoundedToolLoop(true, 4);
+    }
+
+    @Test
+    void ordinaryReplyStillSummarizesAtTheIterationLimit() {
+        assertBoundedToolLoop(false, 3);
+    }
+
+    private void assertBoundedToolLoop(boolean structured, int expectedCalls) {
+        AtomicInteger rounds = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages -> {
+                            int round = rounds.incrementAndGet();
+                            if (structured ? round == 2 : round <= 2) {
+                                return List.of(weatherToolCall("weather-" + round));
+                            }
+                            return List.of(plainResponse());
+                        });
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerTool(new DummyTools());
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .sysPrompt("test")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(2)
+                        .structuredOutputGraceIters(2)
+                        .build();
+
+        var reply = structured ? agent.call(userMsg(), WeatherInfo.class) : agent.call(userMsg());
+        Msg result = reply.block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(expectedCalls, rounds.get());
+    }
+
+    @Test
+    void restoredIterationDoesNotStartANewGraceWindow() {
+        AtomicInteger rounds = new AtomicInteger();
+        ConfigurableMockModel model =
+                new ConfigurableMockModel(
+                        false,
+                        false,
+                        messages -> {
+                            rounds.incrementAndGet();
+                            return List.of(plainResponse());
+                        });
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test-agent")
+                        .model(model)
+                        .maxIters(2)
+                        .structuredOutputGraceIters(2)
+                        .build();
+        RuntimeContext context =
+                RuntimeContext.builder()
+                        .sessionId("resumed")
+                        .put(AgentExecutionPosition.class, new AgentExecutionPosition(3, 2))
+                        .build();
+
+        Msg result =
+                agent.call(List.of(userMsg()), WeatherInfo.class, context)
+                        .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(2, rounds.get(), "One remaining grace round and one summary");
+    }
+
+    private static ChatResponse plainResponse() {
+        return ChatResponse.builder()
+                .content(List.of(TextBlock.builder().text("Plain response").build()))
+                .build();
+    }
+
+    private static ChatResponse weatherToolCall(String id) {
+        Map<String, Object> input = Map.of("city", "Shanghai");
+        return ChatResponse.builder()
+                .id(id)
+                .content(
+                        List.of(
+                                ToolUseBlock.builder()
+                                        .id(id)
+                                        .name("getWeather")
+                                        .input(input)
+                                        .content(JsonUtils.getJsonCodec().toJson(input))
+                                        .build()))
+                .build();
     }
 
     @Test

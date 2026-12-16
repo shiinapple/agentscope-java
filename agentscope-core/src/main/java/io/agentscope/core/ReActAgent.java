@@ -951,7 +951,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 b.flatStopOnReject != null
                         ? b.flatStopOnReject
                         : ReactConfig.DEFAULT_STOP_ON_REJECT;
-        return new ReactConfig(b.maxIters, stop);
+        return new ReactConfig(b.maxIters, stop, b.structuredOutputGraceIters);
     }
 
     // ==================== RuntimeContext ====================
@@ -2741,13 +2741,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /** The tool result message from the successful {@code generate_response} call. */
         Msg soResultMsg;
 
-        /**
-         * Cumulative count of forced {@code generate_response} calls. {@code 0} = never forced;
-         * when greater than {@code 0} the next reasoning round consumes the flag to force
-         * {@code tool_choice} (or a prompt reminder), and the value doubles as the retry cap: at
-         * {@code 3} we stop forcing and finish without structured data to avoid a deadlock loop.
-         */
-        int soForceToolChoiceCount;
+        /** Prose retries spent before maxIters. Later rounds are counted by iteration index. */
+        int soProseRetries;
+
+        /** Only the immediate retry is forced if the model calls another tool instead. */
+        int soProseRetryIteration = -1;
 
         /**
          * Per-call referee of the {@code ON_FINAL_ANSWER} chain: consultation protocol,
@@ -3598,8 +3596,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * decides whether to continue to acting or return early (HITL stop, gotoReasoning, or finished).
          *
          * @param iter Current iteration number
-         * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning and the
-         * structured-output forced retries)
+         * @param ignoreMaxIters If true, skip the iteration cap for an explicit reasoning retry
          * @return Mono containing the next phase or terminal result
          */
         private Mono<LoopState> reasoning(int iter, boolean ignoreMaxIters) {
@@ -3609,8 +3606,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private Mono<LoopState> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
             lastSessionIteration = iter;
-            // Check maxIters unless ignoreMaxIters is set
-            if (!ignoreMaxIters && iter >= maxIters) {
+            boolean atIterationLimit = !ignoreMaxIters && iter >= maxIters;
+            boolean structuredOutputPending = soTool != null && !soCompleted;
+            // A resumed invocation may already be partway through the grace window.
+            if (atIterationLimit
+                    && (!structuredOutputPending
+                            || iter - maxIters
+                                    >= reactConfig.structuredOutputGraceIters() - soProseRetries)) {
                 InvocationRecorder recorder = InvocationRecorder.from(rc);
                 if (recorder != null) recorder.finalizationStep();
                 return summarizing().map(LoopDone::new);
@@ -3642,12 +3644,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             .build(),
                                                     options);
                                 }
-                                // Force generate_response when the previous round finished
-                                // without calling it. Mutually exclusive with nativeResponseFormat
-                                // above: soForceToolChoiceCount is only set on the fallback path
-                                // (soTool != null), where nativeResponseFormat is always null.
-                                if (soForceToolChoiceCount > 0
-                                        && soTool != null
+                                // The synthetic response tool uses the same constraint for
+                                // prose retries and post-limit rounds.
+                                if ((atIterationLimit || iter == soProseRetryIteration)
+                                        && structuredOutputPending
                                         && getModel(rc).supportsToolChoiceSpecific()) {
                                     options =
                                             GenerateOptions.mergeOptions(
@@ -3766,12 +3766,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 == GenerateReason.PERMISSION_ASKING) {
                                     return Mono.just(new LoopDone(msg));
                                 }
-                                return runPostReasoningPipeline(msg, iter);
+                                return runPostReasoningPipeline(msg, iter, atIterationLimit);
                             });
         }
 
         @SuppressWarnings("deprecation")
-        private Mono<LoopState> runPostReasoningPipeline(Msg msg, int iter) {
+        private Mono<LoopState> runPostReasoningPipeline(
+                Msg msg, int iter, boolean structuredOutputGraceRound) {
             return hookDispatcher
                     .firePostReasoning(msg, getModel(rc).getModelName())
                     .flatMap(
@@ -3815,41 +3816,32 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 // Check finish conditions
                                 if (isFinished(eventMsg)) {
-                                    // Structured output still pending: force the model to call
-                                    // generate_response. Retry up to 3 times, then give up to
-                                    // avoid a deadlock loop when the model refuses to call it.
-                                    // The final-answer gate only fires on the attempt that is
-                                    // actually returned, so an accept is never undone by a
-                                    // forced retry.
                                     if (soTool != null && !soCompleted) {
-                                        if (soForceToolChoiceCount < 3) {
-                                            soForceToolChoiceCount++;
-                                            log.debug(
-                                                    "Structured output still pending after finish;"
-                                                            + " forcing retry {} (agent={}#{})",
-                                                    soForceToolChoiceCount,
-                                                    getAgentId(),
-                                                    getName());
-                                            // Persist this round's refusal like any other
-                                            // finished round, so the forced retry sees the
-                                            // model's own prior answer in context.
+                                        int graceBudget = reactConfig.structuredOutputGraceIters();
+                                        boolean proseRetry =
+                                                iter < maxIters - 1
+                                                        && soProseRetries
+                                                                < Math.min(3, graceBudget);
+                                        if (proseRetry
+                                                || iter == maxIters - 1
+                                                || structuredOutputGraceRound) {
                                             if (eventMsg != null) {
                                                 state.contextMutable().add(eventMsg);
                                             }
-                                            // ignoreMaxIters is deliberate: a forced retry
-                                            // must not be cut short by maxIters (e.g. a
-                                            // maxIters=1 caller still gets the pending
-                                            // generate_response), and the total extra model
-                                            // calls stay bounded by the 3-retry ceiling above.
+                                            // The boundary charges rounds at or beyond maxIters.
+                                            if (proseRetry) {
+                                                soProseRetries++;
+                                                soProseRetryIteration = iter + 1;
+                                            }
                                             return applied.thenReturn(
-                                                    new ReasoningStep(iter + 1, true));
+                                                    new ReasoningStep(iter + 1, false));
                                         }
                                         log.warn(
                                                 "Structured output tool '{}' not called after {} "
                                                         + "forced retries; finishing without "
                                                         + "structured data (agent={}#{})",
                                                 STRUCTURED_OUTPUT_TOOL_NAME,
-                                                soForceToolChoiceCount,
+                                                soProseRetries,
                                                 getAgentId(),
                                                 getName());
                                     }
@@ -7066,7 +7058,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return modelConfig;
     }
 
-    /** Returns the reasoning-loop configuration (maxIters, stopOnReject). */
+    /** Returns the reasoning-loop configuration. */
     public ReactConfig getReactConfig() {
         return reactConfig;
     }
@@ -7169,6 +7161,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Toolkit toolkit = new Toolkit();
 
         int maxIters = 10;
+        int structuredOutputGraceIters = ReactConfig.DEFAULT_STRUCTURED_OUTPUT_GRACE_ITERS;
         ExecutionConfig modelExecutionConfig;
         ExecutionConfig toolExecutionConfig;
         GenerateOptions generateOptions;
@@ -7289,6 +7282,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.modelIdentity = this.modelIdentity;
             copy.toolkit = this.toolkit;
             copy.maxIters = this.maxIters;
+            copy.structuredOutputGraceIters = this.structuredOutputGraceIters;
             copy.modelExecutionConfig = this.modelExecutionConfig;
             copy.toolExecutionConfig = this.toolExecutionConfig;
             copy.generateOptions = this.generateOptions;
@@ -7439,6 +7433,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder maxIters(int maxIters) {
             this.maxIters = maxIters;
+            return this;
+        }
+
+        /**
+         * Sets the positive budget for forced rounds that ask the model for structured
+         * output through the synthetic response tool. Defaults to five rounds.
+         *
+         * @param structuredOutputGraceIters maximum number of forced rounds
+         * @return this builder
+         */
+        public Builder structuredOutputGraceIters(int structuredOutputGraceIters) {
+            this.structuredOutputGraceIters = structuredOutputGraceIters;
             return this;
         }
 
@@ -7957,6 +7963,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             b.model = agent.getModel();
             b.modelIdentity = agent.getModelIdentity();
             b.maxIters = agent.getMaxIters();
+            b.structuredOutputGraceIters = agent.getReactConfig().structuredOutputGraceIters();
             b.generateOptions = agent.getGenerateOptions();
             ModelConfig srcModelConfig = agent.getModelConfig();
             if (srcModelConfig != null) {
